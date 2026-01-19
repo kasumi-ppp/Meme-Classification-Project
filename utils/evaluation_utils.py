@@ -31,6 +31,9 @@ def train_one_epoch(model, train_loader, criterion, optimizer, augmenter=None, d
     train_correct = 0
     train_total = 0
     
+    # 初始化混合精度训练
+    scaler = torch.amp.GradScaler('cuda', enabled=device.type == "cuda")
+    
     # 设置进度条
     iterator = tqdm(train_loader, disable=not show_progress)
     
@@ -57,23 +60,29 @@ def train_one_epoch(model, train_loader, criterion, optimizer, augmenter=None, d
                     images[labeled_mask] = labeled_images
                     labels[labeled_mask] = labeled_labels.long()
             
-            # 前向传播
+            # 前向传播（混合精度）
             optimizer.zero_grad()
-            outputs = model(images)
-            
-            # 计算损失（仅考虑有标签数据）
-            labeled_mask = is_labeled.to(device)
-            labeled_outputs = outputs[labeled_mask]
-            labeled_targets = labels[labeled_mask]
+            with torch.amp.autocast('cuda', enabled=device.type == "cuda"):
+                outputs = model(images)
+                
+                # 计算损失（仅考虑有标签数据）
+                labeled_mask = is_labeled.to(device)
+                labeled_outputs = outputs[labeled_mask]
+                labeled_targets = labels[labeled_mask]
+                
+                if len(labeled_outputs) > 0:
+                    loss = criterion(labeled_outputs, labeled_targets)
             
             if len(labeled_outputs) > 0:
-                loss = criterion(labeled_outputs, labeled_targets)
-                loss.backward()
+                # 反向传播和优化
+                scaler.scale(loss).backward()
                 
                 # 梯度裁剪
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 
-                optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
             
             train_loss += loss.item() * len(labeled_outputs)
             _, predicted = labeled_outputs.max(1)
@@ -98,18 +107,23 @@ def train_one_epoch(model, train_loader, criterion, optimizer, augmenter=None, d
                 
                 labels = labels.long()
             
-            # 前向传播
+            # 前向传播（混合精度）
             optimizer.zero_grad()
-            outputs = model(images)
+            with torch.cuda.amp.autocast(enabled=device.type == "cuda"):
+                outputs = model(images)
+                
+                # 计算损失
+                loss = criterion(outputs, labels)
             
-            # 计算损失
-            loss = criterion(outputs, labels)
-            loss.backward()
+            # 反向传播和优化
+            scaler.scale(loss).backward()
             
             # 梯度裁剪
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
             
             train_loss += loss.item() * images.size(0)
             _, predicted = outputs.max(1)

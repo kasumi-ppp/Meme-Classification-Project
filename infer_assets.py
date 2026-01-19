@@ -18,15 +18,15 @@ from src.models.model_builder import ModelBuilder
 from utils.data_utils import get_device
 from utils.evaluation_utils import load_checkpoint
 
-# 配置参数
+# 配置参数（与训练配置保持一致）
 CONFIG = {
     "emotion_classes": ["angry", "confused", "happy", "sad", "shock", "shy"],
-    "clip_model_name": "ViT-L-14",  # 使用更大的CLIP模型
+    "clip_model_name": "ViT-L-14-336",  # 与训练模型保持一致
     "clip_pretrained": "openai",
     "hidden_dim": 512,
     "dropout": 0.5,
-    "batch_size": 64,
-    "confidence_threshold": 0.4  # 降低阈值，让更多图片被分到具体类别
+    "batch_size": 48,  # 与训练配置保持一致
+    "confidence_threshold": 0.5  # 提高阈值，置信度低于0.5的分到others
 }
 
 def load_model(checkpoint_path, device):
@@ -103,7 +103,7 @@ def main():
     print(f"使用设备: {device}")
     
     # 检查点路径
-    checkpoint_path = "checkpoints/stage3_best_model.pth"
+    checkpoint_path = "checkpoints/stage3_best_model.pth"  # 使用阶段3的全微调模型
     if not os.path.exists(checkpoint_path):
         print(f"未找到模型检查点: {checkpoint_path}")
         print("请确保模型已训练完成并保存在正确路径")

@@ -162,11 +162,51 @@ class ModelBuilder:
         return full_model, clip_preprocess
 
 
+class SelfAttention(nn.Module):
+    """
+    自注意力层，用于增强分类头的特征学习能力
+    """
+    def __init__(self, dim, heads=4, dropout=0.1):
+        super(SelfAttention, self).__init__()
+        self.dim = dim
+        self.heads = heads
+        self.head_dim = dim // heads
+        
+        assert self.head_dim * heads == dim, "嵌入维度必须能被头数整除"
+        
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.out = nn.Linear(dim, dim)
+        self.dropout = nn.Dropout(dropout)
+        
+    def forward(self, x):
+        batch_size = x.size(0)
+        
+        # 线性变换和多头注意力
+        q = self.q(x).view(batch_size, -1, self.heads, self.head_dim).transpose(1, 2)
+        k = self.k(x).view(batch_size, -1, self.heads, self.head_dim).transpose(1, 2)
+        v = self.v(x).view(batch_size, -1, self.heads, self.head_dim).transpose(1, 2)
+        
+        # 注意力权重计算
+        attention = torch.matmul(q, k.transpose(-2, -1)) / torch.sqrt(torch.tensor(self.head_dim, dtype=torch.float32))
+        attention = torch.softmax(attention, dim=-1)
+        attention = self.dropout(attention)
+        
+        # 注意力输出
+        out = torch.matmul(attention, v)
+        out = out.transpose(1, 2).contiguous().view(batch_size, -1, self.dim)
+        out = self.out(out)
+        
+        return out.squeeze(1)
+
+
 class ClassificationHead(nn.Module):
     """
     分类头模型，用于CLIP的特征输出
     
-    结构：CLIP特征(512) → 全连接(1024) → BatchNorm → LeakyReLU → Dropout → 全连接(512) → BatchNorm → LeakyReLU → Dropout → 全连接(7)
+    结构：CLIP特征(512) → 全连接(1024) → BatchNorm → LeakyReLU → Dropout → 
+          自注意力层 → 全连接(512) → BatchNorm → LeakyReLU → Dropout → 全连接(7)
     """
     
     def __init__(self, input_dim=512, hidden_dim=512, num_classes=7, dropout=0.4):
@@ -179,12 +219,18 @@ class ClassificationHead(nn.Module):
         """
         super(ClassificationHead, self).__init__()
         
-        # 定义更强大的分类头结构
+        # 定义带有注意力机制的分类头结构
         self.classifier = nn.Sequential(
             nn.Linear(input_dim, 1024),
             nn.BatchNorm1d(1024),
             nn.LeakyReLU(negative_slope=0.1),
-            nn.Dropout(dropout),
+            nn.Dropout(dropout)
+        )
+        
+        # 添加自注意力层
+        self.attention = SelfAttention(dim=1024, heads=4, dropout=dropout)
+        
+        self.final_layers = nn.Sequential(
             nn.Linear(1024, 512),
             nn.BatchNorm1d(512),
             nn.LeakyReLU(negative_slope=0.1),
@@ -201,7 +247,23 @@ class ClassificationHead(nn.Module):
     
     def _init_weights(self):
         """使用He初始化权重"""
+        # 初始化第一部分的分类器
         for layer in self.classifier:
+            if isinstance(layer, nn.Linear):
+                # He初始化权重
+                init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity='relu')
+                # 偏置初始化为0
+                if layer.bias is not None:
+                    init.constant_(layer.bias, 0.0)
+        
+        # 初始化自注意力层
+        for layer in [self.attention.q, self.attention.k, self.attention.v, self.attention.out]:
+            init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity='relu')
+            if layer.bias is not None:
+                init.constant_(layer.bias, 0.0)
+        
+        # 初始化最终层
+        for layer in self.final_layers:
             if isinstance(layer, nn.Linear):
                 # He初始化权重
                 init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity='relu')
@@ -213,7 +275,16 @@ class ClassificationHead(nn.Module):
     
     def forward(self, x):
         """前向传播"""
-        return self.classifier(x)
+        # 第一部分特征提取
+        features = self.classifier(x)
+        
+        # 添加注意力机制
+        attention_features = self.attention(features.unsqueeze(1))
+        
+        # 最终分类
+        outputs = self.final_layers(attention_features)
+        
+        return outputs
 
 
 class FullClassificationModel(nn.Module):

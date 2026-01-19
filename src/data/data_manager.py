@@ -23,11 +23,44 @@ from torchvision.utils import make_grid
 
 # 数据目录配置
 DATA_CONFIG = {
-    "core_data_dir": "archive",              # 核心小样本数据集
-    "semi_data_dir": "anime_emotion_images",  # 半监督数据集
+    "core_data_dir": "data/archive",              # 核心小样本数据集
+    "semi_data_dir": "data",  # 半监督数据集
     "pseudo_data_dir": "data/pseudo_labels",      # 伪标签数据集
     "emotion_classes": ["angry", "confused", "happy", "sad", "shock", "shy"]
 }
+
+
+class CustomUnlabeledDataset(Dataset):
+    """
+    自定义无标签数据集类
+    
+    参数:
+        images: 图片路径列表
+        labels: 标签列表（无标签数据使用-1）
+        transform: 图片预处理变换
+    """
+    def __init__(self, images, labels, transform):
+        self.images = images
+        self.labels = labels
+        self.transform = transform
+        
+    def __len__(self):
+        return len(self.images)
+    
+    def __getitem__(self, idx):
+        img_path = self.images[idx]
+        label = self.labels[idx]
+        
+        try:
+            image = Image.open(img_path).convert("RGB")
+        except Exception as e:
+            print(f"加载图片失败: {img_path}, 错误: {e}")
+            image = Image.new("RGB", (224, 224), color=(255, 255, 255))
+        
+        if self.transform:
+            image = self.transform(image)
+        
+        return image, label
 
 
 class AnimeEmotionDataset(Dataset):
@@ -170,15 +203,37 @@ class DataManager:
         """加载半监督数据集"""
         print("\n📊 加载半监督数据集...")
         
-        self.semi_dataset = AnimeEmotionDataset(
-            data_dir=DATA_CONFIG["semi_data_dir"],
-            transform=self.train_transform,
-            classes=DATA_CONFIG["emotion_classes"],
-            is_labeled=is_labeled
+        # 获取无标签数据的子目录（排除archive）
+        semi_data_path = DATA_CONFIG["semi_data_dir"]
+        all_subdirs = os.listdir(semi_data_path)
+        # 只加载无标签的子目录
+        unlabeled_subdirs = [d for d in all_subdirs if d != "archive" and os.path.isdir(os.path.join(semi_data_path, d))]
+        
+        print(f"  找到无标签子目录: {unlabeled_subdirs}")
+        
+        # 为每个无标签子目录创建数据集
+        all_images = []
+        all_labels = []
+        
+        for subdir in unlabeled_subdirs:
+            subdir_path = os.path.join(semi_data_path, subdir)
+            # 加载该子目录下的所有图片
+            files = os.listdir(subdir_path)
+            image_files = [f for f in files if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.webp'))]
+            
+            for img_file in image_files:
+                img_path = os.path.join(subdir_path, img_file)
+                all_images.append(img_path)
+                # 无标签数据使用-1作为占位符
+                all_labels.append(-1)
+        
+        self.semi_dataset = CustomUnlabeledDataset(
+            images=all_images,
+            labels=all_labels,
+            transform=self.train_transform
         )
         
         print(f"  半监督数据集总图片数: {len(self.semi_dataset)}")
-        print(f"  情感类别数: {len(self.semi_dataset.class_to_idx)}")
         
         return self.semi_dataset
     
@@ -238,13 +293,14 @@ class DataManager:
                 class_name = original_dataset.classes[idx]
                 print(f"    {class_name}: {count}")
     
-    def create_dataloaders(self, batch_size=32, use_semi_supervised=False):
+    def create_dataloaders(self, batch_size=32, use_semi_supervised=False, pin_memory=True):
         """
         创建数据加载器
         
         参数:
             batch_size: 批次大小
             use_semi_supervised: 是否使用半监督学习
+            pin_memory: 是否使用pin_memory加速数据传输
         
         返回:
             train_loader: 训练集数据加载器
@@ -259,7 +315,7 @@ class DataManager:
             batch_size=batch_size,
             shuffle=False,
             num_workers=4,
-            pin_memory=True
+            pin_memory=pin_memory
         )
         
         test_loader = DataLoader(
@@ -267,7 +323,7 @@ class DataManager:
             batch_size=batch_size,
             shuffle=False,
             num_workers=4,
-            pin_memory=True
+            pin_memory=pin_memory
         )
         
         if use_semi_supervised and self.semi_dataset is not None:
@@ -282,20 +338,20 @@ class DataManager:
                 batch_size=batch_size,
                 shuffle=True,
                 num_workers=4,
-                pin_memory=True
+                pin_memory=pin_memory
             )
             
             print(f"  半监督训练集: {len(semi_supervised_dataset)} 张图片")
             print(f"    其中有标签数据: {len(self.train_dataset)} 张")
             print(f"    其中无标签数据: {len(self.semi_dataset)} 张")
         else:
-            # 仅使用有标签数据创建训练集
+            # 仅使用有标签数据训练
             train_loader = DataLoader(
                 self.train_dataset,
                 batch_size=batch_size,
                 shuffle=True,
                 num_workers=4,
-                pin_memory=True
+                pin_memory=pin_memory
             )
             
             print(f"  仅使用有标签数据训练，样本数: {len(self.train_dataset)}")

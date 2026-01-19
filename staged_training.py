@@ -74,11 +74,11 @@ CONFIG = {
     "val_ratio": 0.15,
     "test_ratio": 0.15,
     
-    # 批次大小
-    "batch_size": 64,
+    # 批次大小（336x336分辨率下适配12GB显存）
+    "batch_size": 48,
     
-    # 模型配置
-    "clip_model_name": "ViT-B-32",
+    # 模型配置 - 使用优化的336x336分辨率版本
+    "clip_model_name": "ViT-L-14-336",  # 使用336x336分辨率优化的CLIP模型
     "clip_pretrained": "openai",
     "hidden_dim": 512,
     "dropout": 0.5,
@@ -86,7 +86,7 @@ CONFIG = {
     # 训练配置 - 阶段1：小样本基础训练
     "stage1": {
         "num_epochs": 30,
-        "learning_rate": 2e-4,
+        "learning_rate": 1e-4,  # 降低学习率，适配更大模型
         "weight_decay": 1e-5,
         "freeze_clip": True,
         "augment": True
@@ -144,8 +144,8 @@ class StagedTrainer:
         self.augmenter = None
         self.class_weights = None
         
-        # 初始化数据组件
-        self.train_transform, self.val_test_transform = get_transforms()
+        # 初始化数据组件 - 提升分辨率到336x336以提高性能和显存利用率
+        self.train_transform, self.val_test_transform = get_transforms(image_size=336)
         
         # 初始化训练历史记录
         self.history = {
@@ -223,7 +223,7 @@ class StagedTrainer:
         
         return model
     
-    def stage1_basic_training(self):
+    def stage1_small_sample_training(self):
         """阶段1：小样本基础训练"""
         print("\n\n📌 阶段1：小样本基础训练")
         print("-" * 50)
@@ -341,7 +341,19 @@ class StagedTrainer:
         current_model = base_model
         confidence_step = (self.config["stage2"]["initial_confidence"] - self.config["stage2"]["final_confidence"]) / (self.config["stage2"]["num_iterations"] - 1)
         
-        for iteration in range(self.config["stage2"]["num_iterations"]):
+        # 确定起始迭代
+        start_iteration = self.resume_info.get('iteration', 0)
+        total_iterations = self.config['stage2']['num_iterations']
+        
+        # 如果起始迭代已经等于或超过总迭代数，跳过阶段2
+        if start_iteration >= total_iterations:
+            print(f"  ✅ 阶段2迭代已完成 (起始迭代: {start_iteration+1} ≥ 总迭代数: {total_iterations})")
+            print("  直接进入阶段3训练")
+            return current_model
+            
+        print(f"  开始迭代: {start_iteration+1} | 总迭代数: {total_iterations}")
+        
+        for iteration in range(start_iteration, total_iterations):
             print(f"\n迭代 {iteration+1}/{self.config['stage2']['num_iterations']}")
             
             # 计算当前置信度阈值
@@ -374,12 +386,12 @@ class StagedTrainer:
             # 3. 模型微调
             print("  微调模型...")
             
-            # 创建数据加载器
+            # 创建数据加载器 - 减少num_workers避免资源竞争
             train_loader = DataLoader(
                 merged_dataset,
                 batch_size=self.config["batch_size"],
                 shuffle=True,
-                num_workers=4,
+                num_workers=0,  # 改为0使用单进程加载
                 pin_memory=True
             )
             
@@ -387,7 +399,7 @@ class StagedTrainer:
                 self.val_dataset,
                 batch_size=self.config["batch_size"],
                 shuffle=False,
-                num_workers=4,
+                num_workers=0,  # 改为0使用单进程加载
                 pin_memory=True
             )
             
@@ -470,9 +482,9 @@ class StagedTrainer:
         # 构建模型
         model = base_model
         
-        # 解冻全部层或仅冻结前5层
-        print("\n解冻CLIP全部层...")
-        self.unfreeze_clip_layers(model, num_layers=None)  # 解冻全部层
+        # 调整CLIP解冻层数，平衡显存占用和训练效果
+        print("\n调整CLIP层解冻策略：解冻最后5层，平衡显存占用和训练效果...")
+        self.unfreeze_clip_layers(model, num_layers=5)  # 解冻最后5层，适度增加训练灵活性
         
         # 初始化损失函数和优化器
         criterion = nn.CrossEntropyLoss(weight=self.class_weights)
@@ -488,10 +500,20 @@ class StagedTrainer:
             T_max=self.config["stage3"]["num_epochs"]
         )
         
-        # 创建数据加载器
+        # 调整batch_size大小，使显存占用保持在8-10GB范围
+        stage3_batch_size = max(16, int(self.config["batch_size"] // 2.5))  # 阶段3batch_size为阶段1的1/2.5
+        print(f"  阶段3批量大小: {stage3_batch_size} (平衡显存占用版本)")
+        
+        # 创建数据加载器，恢复pin_memory以提高数据传输效率
         train_loader, val_loader, _ = self.data_manager.create_dataloaders(
-            batch_size=self.config["batch_size"]
+            batch_size=stage3_batch_size,
+            pin_memory=True  # 恢复pin_memory提高效率，显存占用增加可控
         )
+        
+        # 手动清理内存
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
         
         # 训练模型
         best_val_f1 = 0.0
@@ -580,12 +602,12 @@ class StagedTrainer:
         # 导入tqdm
         from tqdm import tqdm
         
-        # 创建无标签数据加载器
+        # 创建无标签数据加载器 - 减少num_workers避免资源竞争
         unlabeled_loader = torch.utils.data.DataLoader(
             self.data_manager.semi_dataset,
             batch_size=self.config["batch_size"],
             shuffle=False,
-            num_workers=4,
+            num_workers=0,  # 改为0使用单进程加载
             pin_memory=True
         )
         
@@ -643,33 +665,61 @@ class StagedTrainer:
         
         checkpoint_dir = self.config.get('checkpoint_dir', 'checkpoints')
         
-        # 检查各阶段的检查点
+        # 动态查找各阶段的最新检查点
         checkpoints = {
-            'stage3': os.path.join(checkpoint_dir, 'stage3_best_model.pth'),
-            'stage2': os.path.join(checkpoint_dir, 'stage2_iteration3_model.pth'),
-            'stage1': os.path.join(checkpoint_dir, 'stage1_best_model.pth')
+            'stage3': os.path.join(checkpoint_dir, 'stage3_best_model.pth')
         }
+        
+        # 动态查找阶段2的最新迭代检查点
+        stage2_checkpoints = []
+        if os.path.exists(checkpoint_dir):
+            for file in os.listdir(checkpoint_dir):
+                if file.startswith('stage2_iteration') and file.endswith('_model.pth'):
+                    stage2_checkpoints.append(os.path.join(checkpoint_dir, file))
+        
+        # 按迭代次数排序，取最新的一个
+        if stage2_checkpoints:
+            # 按文件名中的迭代次数排序
+            stage2_checkpoints.sort(key=lambda x: int(x.split('iteration')[1].split('_')[0]), reverse=True)
+            checkpoints['stage2'] = stage2_checkpoints[0]
+        
+        # 最后添加阶段1的检查点，确保优先级：stage3 → stage2 → stage1
+        checkpoints['stage1'] = os.path.join(checkpoint_dir, 'stage1_best_model.pth')
         
         # 按优先级检查（从后向前）
         for stage, checkpoint_path in checkpoints.items():
             if os.path.exists(checkpoint_path):
                 self.resume_info['stage'] = stage
                 self.resume_info['model_path'] = checkpoint_path
-                print(f"🔄 检测到{stage}阶段的检查点，将从该阶段恢复训练")
+                if stage == 'stage2':
+                    iteration = int(os.path.basename(checkpoint_path).split('iteration')[1].split('_')[0])
+                    self.resume_info['iteration'] = iteration
+                    print(f"🔄 检测到{stage}阶段的检查点（迭代{iteration}），将从该阶段恢复训练")
+                else:
+                    print(f"🔄 检测到{stage}阶段的检查点，将从该阶段恢复训练")
                 return True
         
         # 如果指定了resume_stage
         if self.config.get('resume_stage') is not None:
             stage = self.config['resume_stage']
-            if stage in checkpoints:
-                checkpoint_path = checkpoints[stage]
-                if os.path.exists(checkpoint_path):
-                    self.resume_info['stage'] = stage
-                    self.resume_info['model_path'] = checkpoint_path
-                    print(f"🔄 从指定的{stage}阶段检查点恢复训练")
+            if stage in checkpoints and os.path.exists(checkpoints[stage]):
+                self.resume_info['stage'] = stage
+                self.resume_info['model_path'] = checkpoints[stage]
+                print(f"🔄 从指定的{stage}阶段检查点恢复训练")
+                return True
+            elif stage == 'stage2':
+                # 动态查找指定阶段2的检查点
+                if stage2_checkpoints:
+                    self.resume_info['stage'] = 'stage2'
+                    self.resume_info['model_path'] = stage2_checkpoints[0]
+                    iteration = int(os.path.basename(stage2_checkpoints[0]).split('iteration')[1].split('_')[0])
+                    self.resume_info['iteration'] = iteration
+                    print(f"🔄 从指定的{stage}阶段恢复训练（迭代{iteration}）")
                     return True
                 else:
-                    print(f"⚠️  指定的{stage}阶段检查点不存在")
+                    print(f"⚠️  指定的{stage}阶段没有可用的检查点")
+            else:
+                print(f"⚠️  指定的{stage}阶段检查点不存在")
         
         print("📭 未检测到可恢复的检查点，将从头开始训练")
         return False
@@ -821,8 +871,14 @@ class StagedTrainer:
         # 检查断点续传
         is_resume = self.check_resume_checkpoint()
         
+        # 初始化时间变量
+        stage1_time = 0  # 默认值
+        stage2_time = 0  # 默认值
+        stage3_time = 0  # 默认值
+        
         # 阶段1：小样本基础训练
-        if not is_resume or self.resume_info['stage'] == 'stage1':
+        if not is_resume:
+            # 没有检查点，从头开始训练阶段1
             print("\n📋 阶段1：小样本基础训练开始")
             stage1_start = time.time()
             base_model = self.stage1_basic_training()
@@ -846,11 +902,21 @@ class StagedTrainer:
             print(f"   预计剩余时间: {self._format_time(estimated_remaining_time)}")
             print(f"   预计总时间: {self._format_time(estimated_total_time)}")
         else:
-            # 从后续阶段恢复，加载阶段1的模型
-            print("🔄 从后续阶段恢复训练，跳过阶段1")
-            base_model = self.build_model(freeze_clip=self.config["stage1"]["freeze_clip"])
+            # 有检查点，根据检查点阶段决定是否跳过阶段1
             if self.resume_info['stage'] == 'stage1':
-                load_checkpoint(base_model, None, "checkpoints/stage1_best_model.pth")
+                print("🔄 检测到阶段1的检查点，加载模型后继续训练阶段2")
+                base_model = self.build_model(freeze_clip=self.config["stage1"]["freeze_clip"])
+                load_checkpoint(base_model, None, self.resume_info['model_path'])
+            elif self.resume_info['stage'] == 'stage2':
+                print("🔄 检测到阶段2的检查点，加载模型后继续训练阶段2")
+                # 从阶段2检查点恢复时，需要使用stage2的冻结策略
+                base_model = self.build_model(freeze_clip=self.config["stage2"]["freeze_clip"])
+                load_checkpoint(base_model, None, self.resume_info['model_path'])
+            else:
+                print(f"🔄 从{self.resume_info['stage']}阶段恢复训练，跳过阶段1")
+                base_model = self.build_model(freeze_clip=self.config["stage1"]["freeze_clip"])
+                if self.resume_info['stage'] == 'stage1':
+                    load_checkpoint(base_model, None, self.resume_info['model_path'])
             
         # 阶段2：半监督迭代训练
         if not is_resume or self.resume_info['stage'] == 'stage2' or self.resume_info['stage'] == 'stage1':
@@ -874,9 +940,12 @@ class StagedTrainer:
         else:
             # 从阶段3恢复，加载阶段2的模型
             print("🔄 从阶段3恢复训练，跳过阶段2")
+            stage2_start = time.time()
             semi_supervised_model = self.build_model(freeze_clip=self.config["stage2"]["freeze_clip"])
             if self.resume_info['stage'] == 'stage2':
-                load_checkpoint(semi_supervised_model, None, "checkpoints/stage2_iteration3_model.pth")
+                load_checkpoint(semi_supervised_model, None, self.resume_info['model_path'])
+            stage2_time = time.time() - stage2_start
+            print(f"📋 阶段2加载完成，耗时: {self._format_time(stage2_time)}")
         
         # 阶段3：全模型微调
         print("\n📋 阶段3：全模型微调开始")
