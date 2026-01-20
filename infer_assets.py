@@ -26,7 +26,7 @@ CONFIG = {
     "hidden_dim": 512,
     "dropout": 0.5,
     "batch_size": 48,  # 与训练配置保持一致
-    "confidence_threshold": 0.2,  # 提高阈值，置信度低于0.5的分到others
+    "confidence_threshold": 0.5,  # 提高阈值，置信度低于0.5的分到others
     "use_prompt": True,
     "emotion_prompts": [
         "happy, smiling, cheerful expression, bright eyes",
@@ -114,7 +114,7 @@ def main():
     print(f"使用设备: {device}")
     
     # 检查点路径
-    checkpoint_path = "checkpoints/stage3_best_model.pth"  # 使用阶段3的全微调模型
+    checkpoint_path = "E:\项目文件\Meme Classification Project\checkpoints\stage3_best_model.pth"  # 使用阶段1的模型，与6类别配置匹配
     if not os.path.exists(checkpoint_path):
         print(f"未找到模型检查点: {checkpoint_path}")
         print("请确保模型已训练完成并保存在正确路径")
@@ -126,7 +126,7 @@ def main():
     print("模型加载完成")
     
     # 检查assets目录
-    assets_dir = "assets"
+    assets_dir = "E:\项目文件\Meme Classification Project\data\无标签数据集（二次元表情包）"
     if not os.path.exists(assets_dir):
         print(f"未找到assets目录: {assets_dir}")
         return

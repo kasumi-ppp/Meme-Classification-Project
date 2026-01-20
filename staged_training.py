@@ -25,7 +25,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from src.models.model_builder import ModelBuilder
 from src.data.data_manager import DataManager, get_transforms, AdvancedAugmentation
 from utils.data_utils import set_seed, get_device, calculate_class_weights, print_gpu_usage
-from utils.evaluation_utils import train_one_epoch, evaluate, save_checkpoint, load_checkpoint, plot_training_history, FocalLoss
+from utils.evaluation_utils import train_one_epoch, evaluate, save_checkpoint, load_checkpoint, plot_training_history
 from torch.utils.data import DataLoader, Dataset
 
 
@@ -88,22 +88,19 @@ CONFIG = {
     "seed": 42,
     
     # 数据集配置
-    "labeled_data_dir": "memes",
+    "labeled_data_dir": "archive",
     "unlabeled_data_dir": "anime_emotion_images",
-    "emotion_classes": ["angry", "confused", "happy", "like", "sad", "see", "shy", "sigh", "surprised"],
+    "emotion_classes": ["angry", "confused", "happy", "sad", "shock", "shy"],
     
-    # 提示词配置 - 增强版，添加视觉描述和层次化结构
+    # 提示词配置
     "use_prompt": True,
     "emotion_prompts": [
-        "angry anime character, furious expression, frowning eyebrows, sharp piercing eyes, clenched teeth, annoyed look, aggressive posture",
-        "confused anime character, puzzled expression, tilted head, questioning eyes, uncertain look, bewildered face, furrowed brows",
-        "very happy anime character, wide smile, cheerful expression, bright sparkling eyes, laughing with open mouth, joyful demeanor, energetic pose",
-        "anime character showing like, heart-shaped eyes, thumbs up gesture, warm smile, approval expression, love and appreciation",
-        "sad anime character, teary eyes, downcast gaze, crying face, depressed expression, melancholy look, sorrowful demeanor",
-        "anime character watching carefully, focused expression, curious eyes, staring intently, observing with attention, careful look",
-        "shy anime character, blushing cheeks, embarrassed expression, looking away shyly, timid demeanor, bashful smile, modest posture",
-        "anime character sighing, helpless expression, tired eyes, exhausted look, weary demeanor, resigned posture, defeated expression",
-        "surprised anime character, wide eyes, open mouth, shocked expression, astonished look, amazed eyes, unexpected reaction"
+        "happy, smiling, cheerful expression, bright eyes",
+        "angry, furious expression, frowning, sharp eyes",
+        "confused, puzzled expression, tilted head",
+        "sad, crying, teary eyes, downcast gaze",
+        "shy, blushing, embarrassed expression, looking away",
+        "shocked, surprised expression, wide eyes, open mouth"
     ],
     
     # 数据拆分比例
@@ -111,31 +108,31 @@ CONFIG = {
     "val_ratio": 0.15,
     "test_ratio": 0.15,
     
-    # 批次大小（增加到64以提高半监督迭代速度）
-    "batch_size": 64,
+    # 批次大小（336x336分辨率下适配12GB显存）
+    "batch_size": 48,
     
-    # 模型配置 - 恢复原始大模型配置
-    "clip_model_name": "ViT-L-14-336",  # 恢复原始大模型
+    # 模型配置 - 使用优化的336x336分辨率版本
+    "clip_model_name": "ViT-L-14-336",  # 使用336x336分辨率优化的CLIP模型
     "clip_pretrained": "openai",
-    "hidden_dim": 1024,  # 恢复原始维度
-    "dropout": 0.4,  # 增加dropout率，提高正则化效果
+    "hidden_dim": 512,
+    "dropout": 0.5,
     
     # 训练配置 - 阶段1：小样本基础训练
     "stage1": {
         "num_epochs": 30,
         "learning_rate": 1e-4,  # 降低学习率，适配更大模型
-        "weight_decay": 5e-5,  # 增加权重衰减，提高正则化效果
+        "weight_decay": 0.05,
         "freeze_clip": True,
         "augment": True
     },
     
     # 训练配置 - 阶段2：半监督迭代训练
     "stage2": {
-        "num_iterations": 3,  # 增加迭代次数
-        "initial_confidence": 0.75,  # 降低初始置信度阈值
-        "final_confidence": 0.60,  # 降低最终置信度阈值
+        "num_iterations": 2,
+        "initial_confidence": 0.80,
+        "final_confidence": 0.75,
         "learning_rate": 1e-5,
-        "weight_decay": 5e-5,  # 增加权重衰减，提高正则化效果
+        "weight_decay": 0.05,
         "freeze_clip": True,  # 将在训练中解冻最后2层
         "augment": True
     },
@@ -144,7 +141,7 @@ CONFIG = {
     "stage3": {
         "num_epochs": 15,
         "learning_rate": 5e-6,
-        "weight_decay": 5e-5,  # 增加权重衰减，提高正则化效果
+        "weight_decay": 0.05,
         "freeze_clip": False,  # 解冻全部层
         "augment": True
     },
@@ -161,23 +158,7 @@ CONFIG = {
     
     # 可视化配置
     "plot_training_curve": True,  # 是否绘制训练曲线
-    "save_plot_path": "results/training_curve.png",  # 训练曲线保存路径
-    
-    # 显存优化配置 - 提高显存利用率
-    "ram_optimization": {
-        "data_loader_ram": {
-            "num_workers": 4,  # 增加worker数量，提高CPU并行处理能力
-            "prefetch_factor": 2,  # 增加预加载批次，减少GPU等待
-            "pin_memory": True,  # 启用pin_memory，加速CPU到GPU的数据传输
-        },
-        "model_ram": {
-            "gradient_checkpointing": False,  # 禁用梯度检查点，提高显存使用和训练速度
-        },
-        "training_ram": {
-            "mixed_precision": True,  # 保持混合精度，平衡显存和精度
-            "empty_cache": False,  # 减少清理频率，提高训练效率
-        }
-    }
+    "save_plot_path": "results/training_curve.png"  # 训练曲线保存路径
 }
 
 
@@ -276,20 +257,6 @@ class StagedTrainer:
             emotion_prompts=self.config["emotion_prompts"]
         )
         
-        # 启用梯度检查点以减少内存使用
-        if self.config["ram_optimization"]["model_ram"]["gradient_checkpointing"]:
-            print("🔧 启用梯度检查点以优化内存使用...")
-            # 使用PyTorch的梯度检查点功能
-            try:
-                import torch.utils.checkpoint as checkpoint
-                if hasattr(model, 'clip_model') and hasattr(model.clip_model, 'visual'):
-                    # 对CLIP视觉模型的每个层应用梯度检查点
-                    for layer in model.clip_model.visual.transformer.resblocks:
-                        layer.gradient_checkpointing = True
-                print("✅ 梯度检查点已启用")
-            except Exception as e:
-                print(f"⚠️  无法启用梯度检查点: {e}")
-        
         return model
     
     def stage1_small_sample_training(self):
@@ -304,8 +271,7 @@ class StagedTrainer:
         print_gpu_usage()
         
         # 初始化损失函数和优化器
-        # 使用FocalLoss代替交叉熵损失，解决类别不平衡问题
-        criterion = FocalLoss(alpha=self.class_weights, gamma=2, reduction='mean')
+        criterion = nn.CrossEntropyLoss(weight=self.class_weights)
         optimizer = optim.AdamW(
             model.parameters(),
             lr=self.config["stage1"]["learning_rate"],
@@ -323,10 +289,7 @@ class StagedTrainer:
         
         # 创建数据加载器
         train_loader, val_loader, _ = self.data_manager.create_dataloaders(
-            batch_size=self.config["batch_size"],
-            num_workers=self.config["ram_optimization"]["data_loader_ram"]["num_workers"],
-            prefetch_factor=self.config["ram_optimization"]["data_loader_ram"]["prefetch_factor"],
-            pin_memory=self.config["ram_optimization"]["data_loader_ram"]["pin_memory"]
+            batch_size=self.config["batch_size"]
         )
         
         # 训练模型
@@ -432,7 +395,6 @@ class StagedTrainer:
             # 计算当前置信度阈值
             current_confidence = self.config["stage2"]["initial_confidence"] - (iteration * confidence_step)
             print(f"  当前置信度阈值: {current_confidence:.4f}")
-            print(f"  半监督数据集大小: {len(self.data_manager.semi_dataset)} 张图片")
             
             # 1. 伪标签生成
             print("  生成伪标签...")
@@ -460,17 +422,13 @@ class StagedTrainer:
             # 3. 模型微调
             print("  微调模型...")
             
-            # 切换到微调阶段专用增强策略
-            self.data_manager.set_finetuning_transform(image_size=336)
-            
-            # 创建数据加载器
+            # 创建数据加载器 - 减少num_workers避免资源竞争
             train_loader = DataLoader(
                 merged_dataset,
                 batch_size=self.config["batch_size"],
                 shuffle=True,
-                num_workers=self.config["ram_optimization"]["data_loader_ram"]["num_workers"],  # 使用配置的worker数量
-                pin_memory=self.config["ram_optimization"]["data_loader_ram"]["pin_memory"],
-                prefetch_factor=self.config["ram_optimization"]["data_loader_ram"]["prefetch_factor"]
+                num_workers=0,  # 改为0使用单进程加载
+                pin_memory=True
             )
             
             val_loader = DataLoader(
@@ -492,17 +450,13 @@ class StagedTrainer:
                 weight_decay=self.config["stage2"]["weight_decay"]
             )
             
-            # 创建学习率调度器 - 使用CosineAnnealingWarmRestarts获得更精细的学习率调整
-            scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            # 创建学习率调度器
+            scheduler = optim.lr_scheduler.CosineAnnealingLR(
                 optimizer, 
-                T_0=2,  # 第一个周期长度
-                T_mult=1,  # 后续周期长度保持不变
-                eta_min=1e-7,  # 最小学习率
-                verbose=True
+                T_max=2  # 每轮迭代训练2个epoch
             )
             
-            # 使用FocalLoss代替交叉熵损失，解决类别不平衡问题
-            criterion = FocalLoss(alpha=self.class_weights, gamma=2, reduction='mean')
+            criterion = nn.CrossEntropyLoss(weight=self.class_weights)
             
             # 微调模型
             for epoch in range(2):  # 每轮迭代训练2个epoch
@@ -569,8 +523,7 @@ class StagedTrainer:
         self.unfreeze_clip_layers(model, num_layers=5)  # 解冻最后5层，适度增加训练灵活性
         
         # 初始化损失函数和优化器
-        # 使用FocalLoss代替交叉熵损失，解决类别不平衡问题
-        criterion = FocalLoss(alpha=self.class_weights, gamma=2, reduction='mean')
+        criterion = nn.CrossEntropyLoss(weight=self.class_weights)
         optimizer = optim.AdamW(
             model.parameters(),
             lr=self.config["stage3"]["learning_rate"],
@@ -584,15 +537,13 @@ class StagedTrainer:
         )
         
         # 调整batch_size大小，使显存占用保持在8-10GB范围
-        stage3_batch_size = max(32, int(self.config["batch_size"] * 0.9))  # 阶段3batch_size调整为配置的90%
-        print(f"  阶段3批量大小: {stage3_batch_size} (优化显存利用率版本)")
+        stage3_batch_size = max(16, int(self.config["batch_size"] // 2.5))  # 阶段3batch_size为阶段1的1/2.5
+        print(f"  阶段3批量大小: {stage3_batch_size} (平衡显存占用版本)")
         
-        # 创建数据加载器，使用优化的参数提高显存利用率
+        # 创建数据加载器，恢复pin_memory以提高数据传输效率
         train_loader, val_loader, _ = self.data_manager.create_dataloaders(
             batch_size=stage3_batch_size,
-            num_workers=self.config["ram_optimization"]["data_loader_ram"]["num_workers"],
-            prefetch_factor=self.config["ram_optimization"]["data_loader_ram"]["prefetch_factor"],
-            pin_memory=self.config["ram_optimization"]["data_loader_ram"]["pin_memory"]
+            pin_memory=True  # 恢复pin_memory提高效率，显存占用增加可控
         )
         
         # 手动清理内存
@@ -687,18 +638,17 @@ class StagedTrainer:
         # 导入tqdm
         from tqdm import tqdm
         
-        # 创建无标签数据加载器 - 优化处理速度
+        # 创建无标签数据加载器 - 增加num_workers提高数据加载速度
         unlabeled_loader = torch.utils.data.DataLoader(
             self.data_manager.semi_dataset,
             batch_size=self.config["batch_size"],
             shuffle=False,
-            num_workers=self.config["ram_optimization"]["data_loader_ram"]["num_workers"],  # 使用配置的worker数量
-            pin_memory=self.config["ram_optimization"]["data_loader_ram"]["pin_memory"],  # 使用配置的pin_memory设置
-            prefetch_factor=self.config["ram_optimization"]["data_loader_ram"]["prefetch_factor"]  # 使用配置的prefetch_factor
+            num_workers=4,  # 增加worker数量，提高CPU并行处理能力
+            pin_memory=True,
+            prefetch_factor=2  # 预加载更多批次
         )
         
         with torch.no_grad():
-            # 简化版伪标签生成，减少计算开销
             for images, _ in tqdm(unlabeled_loader):
                 images = images.to(self.device)
                 
@@ -711,16 +661,8 @@ class StagedTrainer:
                 
                 # 选择高置信度的样本
                 high_confidence_mask = max_probs >= confidence_threshold
-                
-                # 只保存高置信度样本
-                if high_confidence_mask.any():
-                    high_confidence_images.append(images[high_confidence_mask].cpu())
-                    high_confidence_labels.append(predicted_labels[high_confidence_mask].cpu())
-            
-            # 只输出基本统计信息
-            if high_confidence_images:
-                total_high_confidence = sum(len(labels) for labels in high_confidence_labels)
-                print(f"  当前阈值({confidence_threshold:.2f})下的样本数: {total_high_confidence}")
+                high_confidence_images.append(images[high_confidence_mask].cpu())
+                high_confidence_labels.append(predicted_labels[high_confidence_mask].cpu())
         
         if len(high_confidence_images) == 0:
             return None
@@ -894,15 +836,11 @@ class StagedTrainer:
         
         # 创建测试集加载器
         _, _, test_loader = self.data_manager.create_dataloaders(
-            batch_size=self.config["batch_size"],
-            num_workers=self.config["ram_optimization"]["data_loader_ram"]["num_workers"],
-            prefetch_factor=self.config["ram_optimization"]["data_loader_ram"]["prefetch_factor"],
-            pin_memory=self.config["ram_optimization"]["data_loader_ram"]["pin_memory"]
+            batch_size=self.config["batch_size"]
         )
         
         # 评估模型
-        # 使用FocalLoss代替交叉熵损失，解决类别不平衡问题
-        criterion = FocalLoss(alpha=self.class_weights, gamma=2, reduction='mean')
+        criterion = nn.CrossEntropyLoss(weight=self.class_weights)
         test_loss, test_acc = evaluate(
             model=model,
             val_loader=test_loader,
