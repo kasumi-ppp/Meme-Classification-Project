@@ -26,7 +26,16 @@ CONFIG = {
     "hidden_dim": 512,
     "dropout": 0.5,
     "batch_size": 48,  # 与训练配置保持一致
-    "confidence_threshold": 0.5  # 提高阈值，置信度低于0.5的分到others
+    "confidence_threshold": 0.2,  # 提高阈值，置信度低于0.5的分到others
+    "use_prompt": True,
+    "emotion_prompts": [
+        "happy, smiling, cheerful expression, bright eyes",
+        "angry, furious expression, frowning, sharp eyes",
+        "confused, puzzled expression, tilted head",
+        "sad, crying, teary eyes, downcast gaze",
+        "shy, blushing, embarrassed expression, looking away",
+        "shocked, surprised expression, wide eyes, open mouth"
+    ]
 }
 
 def load_model(checkpoint_path, device):
@@ -51,7 +60,9 @@ def load_model(checkpoint_path, device):
         freeze_clip=True,  # 推理时冻结CLIP
         hidden_dim=CONFIG["hidden_dim"],
         num_classes=len(CONFIG["emotion_classes"]),
-        dropout=CONFIG["dropout"]
+        dropout=CONFIG["dropout"],
+        use_prompt=CONFIG["use_prompt"],
+        emotion_prompts=CONFIG["emotion_prompts"]
     )
     
     # 加载检查点

@@ -43,18 +43,41 @@ class PseudoLabelDataset(Dataset):
 
 # 创建自定义数据集用于合并
 class MergedDataset(Dataset):
-    def __init__(self, dataset1, dataset2):
+    def __init__(self, dataset1, dataset2, dataset1_weight=1.0):
+        """
+        合并两个数据集，并支持为第一个数据集设置权重
+        
+        参数:
+            dataset1: 第一个数据集（原始标记数据）
+            dataset2: 第二个数据集（伪标签数据）
+            dataset1_weight: 第一个数据集的权重（默认1.0，设置>1可提高其采样概率）
+        """
         self.dataset1 = dataset1
         self.dataset2 = dataset2
-    
+        self.dataset1_weight = dataset1_weight
+        
+        # 创建样本索引列表，根据权重重复第一个数据集的样本
+        self.sample_indices = []
+        
+        # 添加第一个数据集的样本，根据权重重复
+        for i in range(len(dataset1)):
+            # 根据权重添加样本，权重越大，添加次数越多
+            for _ in range(int(self.dataset1_weight)):
+                self.sample_indices.append((i, True))  # True表示来自dataset1
+        
+        # 添加第二个数据集的样本
+        for i in range(len(dataset2)):
+            self.sample_indices.append((i, False))  # False表示来自dataset2
+
     def __len__(self):
-        return len(self.dataset1) + len(self.dataset2)
-    
+        return len(self.sample_indices)
+
     def __getitem__(self, idx):
-        if idx < len(self.dataset1):
-            return self.dataset1[idx]
+        sample_idx, is_dataset1 = self.sample_indices[idx]
+        if is_dataset1:
+            return self.dataset1[sample_idx]
         else:
-            return self.dataset2[idx - len(self.dataset1)]
+            return self.dataset2[sample_idx]
 
 
 # ==============================================
@@ -68,6 +91,17 @@ CONFIG = {
     "labeled_data_dir": "archive",
     "unlabeled_data_dir": "anime_emotion_images",
     "emotion_classes": ["angry", "confused", "happy", "sad", "shock", "shy"],
+    
+    # 提示词配置
+    "use_prompt": True,
+    "emotion_prompts": [
+        "happy, smiling, cheerful expression, bright eyes",
+        "angry, furious expression, frowning, sharp eyes",
+        "confused, puzzled expression, tilted head",
+        "sad, crying, teary eyes, downcast gaze",
+        "shy, blushing, embarrassed expression, looking away",
+        "shocked, surprised expression, wide eyes, open mouth"
+    ],
     
     # 数据拆分比例
     "train_ratio": 0.7,
@@ -218,7 +252,9 @@ class StagedTrainer:
             freeze_clip=freeze_clip,
             hidden_dim=self.config["hidden_dim"],
             num_classes=len(self.config["emotion_classes"]),
-            dropout=self.config["dropout"]
+            dropout=self.config["dropout"],
+            use_prompt=self.config["use_prompt"],
+            emotion_prompts=self.config["emotion_prompts"]
         )
         
         return model
@@ -602,13 +638,14 @@ class StagedTrainer:
         # 导入tqdm
         from tqdm import tqdm
         
-        # 创建无标签数据加载器 - 减少num_workers避免资源竞争
+        # 创建无标签数据加载器 - 增加num_workers提高数据加载速度
         unlabeled_loader = torch.utils.data.DataLoader(
             self.data_manager.semi_dataset,
             batch_size=self.config["batch_size"],
             shuffle=False,
-            num_workers=0,  # 改为0使用单进程加载
-            pin_memory=True
+            num_workers=4,  # 增加worker数量，提高CPU并行处理能力
+            pin_memory=True,
+            prefetch_factor=2  # 预加载更多批次
         )
         
         with torch.no_grad():
@@ -636,14 +673,15 @@ class StagedTrainer:
         
         return PseudoLabelDataset(high_confidence_images, high_confidence_labels)
     
-    def merge_datasets(self, original_dataset, original_indices, pseudo_label_dataset):
+    def merge_datasets(self, original_dataset, original_indices, pseudo_label_dataset, original_weight=1.0):
         """
         合并原始数据集和伪标签数据集
         
         参数:
-            original_dataset: 原始有标签数据集
+            original_dataset: 原始有标签数据集（archive数据集）
             original_indices: 原始训练集索引
             pseudo_label_dataset: 伪标签数据集
+            original_weight: 原始有标签数据的权重（默认1.0，根据用户要求设置）
         
         返回:
             合并后的数据集
@@ -651,7 +689,7 @@ class StagedTrainer:
         # 创建原始训练集
         original_train_dataset = torch.utils.data.Subset(original_dataset, original_indices)
         
-        return MergedDataset(original_train_dataset, pseudo_label_dataset)
+        return MergedDataset(original_train_dataset, pseudo_label_dataset, dataset1_weight=original_weight)
     
     def check_resume_checkpoint(self):
         """
@@ -688,7 +726,8 @@ class StagedTrainer:
         
         # 按优先级检查（从后向前）
         for stage, checkpoint_path in checkpoints.items():
-            if os.path.exists(checkpoint_path):
+            # 确保路径存在且是一个文件
+            if os.path.exists(checkpoint_path) and os.path.isfile(checkpoint_path):
                 self.resume_info['stage'] = stage
                 self.resume_info['model_path'] = checkpoint_path
                 if stage == 'stage2':
@@ -698,11 +737,14 @@ class StagedTrainer:
                 else:
                     print(f"🔄 检测到{stage}阶段的检查点，将从该阶段恢复训练")
                 return True
+            elif os.path.exists(checkpoint_path):
+                # 如果路径存在但不是文件（例如是目录），跳过
+                print(f"⚠️  路径{checkpoint_path}存在但不是一个文件，跳过")
         
         # 如果指定了resume_stage
         if self.config.get('resume_stage') is not None:
             stage = self.config['resume_stage']
-            if stage in checkpoints and os.path.exists(checkpoints[stage]):
+            if stage in checkpoints and os.path.exists(checkpoints[stage]) and os.path.isfile(checkpoints[stage]):
                 self.resume_info['stage'] = stage
                 self.resume_info['model_path'] = checkpoints[stage]
                 print(f"🔄 从指定的{stage}阶段检查点恢复训练")
@@ -875,13 +917,14 @@ class StagedTrainer:
         stage1_time = 0  # 默认值
         stage2_time = 0  # 默认值
         stage3_time = 0  # 默认值
+        avg_epoch_time = 0  # 默认值，避免从检查点恢复时未定义
         
         # 阶段1：小样本基础训练
         if not is_resume:
             # 没有检查点，从头开始训练阶段1
             print("\n📋 阶段1：小样本基础训练开始")
             stage1_start = time.time()
-            base_model = self.stage1_basic_training()
+            base_model = self.stage1_small_sample_training()
             stage1_time = time.time() - stage1_start
             print(f"📋 阶段1训练完成，耗时: {self._format_time(stage1_time)}")
             
@@ -930,13 +973,20 @@ class StagedTrainer:
             if not is_resume or self.resume_info['stage'] == 'stage1':
                 completed_time = stage1_time + stage2_time + data_prep_time
                 remaining_epochs = self.config["stage3"]["num_epochs"]
-                updated_estimated_remaining_time = avg_epoch_time * remaining_epochs
-                updated_estimated_total_time = completed_time + updated_estimated_remaining_time
                 
-                print(f"\n⏱️  训练时间更新：")
-                print(f"   已完成时间: {self._format_time(completed_time)}")
-                print(f"   更新后预计剩余时间: {self._format_time(updated_estimated_remaining_time)}")
-                print(f"   更新后预计总时间: {self._format_time(updated_estimated_total_time)}")
+                # 只有当avg_epoch_time有有效值时才进行时间估计
+                if avg_epoch_time > 0:
+                    updated_estimated_remaining_time = avg_epoch_time * remaining_epochs
+                    updated_estimated_total_time = completed_time + updated_estimated_remaining_time
+                    
+                    print(f"\n⏱️  训练时间更新：")
+                    print(f"   已完成时间: {self._format_time(completed_time)}")
+                    print(f"   更新后预计剩余时间: {self._format_time(updated_estimated_remaining_time)}")
+                    print(f"   更新后预计总时间: {self._format_time(updated_estimated_total_time)}")
+                else:
+                    print(f"\n⏱️  训练时间更新：")
+                    print(f"   已完成时间: {self._format_time(completed_time)}")
+                    print(f"   预计剩余阶段: 阶段3")
         else:
             # 从阶段3恢复，加载阶段2的模型
             print("🔄 从阶段3恢复训练，跳过阶段2")

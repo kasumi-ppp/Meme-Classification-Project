@@ -116,7 +116,9 @@ class ModelBuilder:
                         freeze_clip=True,
                         hidden_dim=512, 
                         num_classes=7, 
-                        dropout=0.3):
+                        dropout=0.3,
+                        use_prompt=False,
+                        emotion_prompts=None):
         """
         构建完整的分类模型
         
@@ -127,6 +129,8 @@ class ModelBuilder:
             hidden_dim: 分类头隐藏层维度
             num_classes: 输出类别数
             dropout: 分类头Dropout概率
+            use_prompt: 是否使用提示词增强
+            emotion_prompts: 情感提示词列表（仅当use_prompt=True时需要）
             
         返回:
             full_model: 完整的分类模型
@@ -150,10 +154,27 @@ class ModelBuilder:
         )
         
         # 创建完整模型
-        full_model = FullClassificationModel(
-            clip_model=clip_model,
-            classification_head=classification_head
-        )
+        if use_prompt and emotion_prompts:
+            print("\n🔧 使用基于提示词增强的分类模型...")
+            
+            # 获取CLIP文本编码器
+            import open_clip
+            tokenizer = open_clip.get_tokenizer(clip_model_name)
+            
+            # 创建基于提示词增强的模型
+            full_model = PromptEnhancedClassificationModel(
+                clip_model=clip_model,
+                classification_head=classification_head,
+                emotion_prompts=emotion_prompts,
+                tokenizer=tokenizer,
+                device=self.device
+            )
+        else:
+            # 创建普通分类模型
+            full_model = FullClassificationModel(
+                clip_model=clip_model,
+                classification_head=classification_head
+            )
         
         full_model.to(self.device)
         print(f"\n✅ 完整模型构建完成")
@@ -312,6 +333,129 @@ class FullClassificationModel(nn.Module):
         
         # 分类
         outputs = self.classification_head(features)
+        return outputs
+    
+    def get_clip_features(self, x):
+        """仅获取CLIP特征"""
+        if hasattr(self.clip_model, 'visual'):
+            return self.clip_model.visual(x)
+        else:
+            return self.clip_model(x)
+    
+    def freeze_clip(self):
+        """冻结CLIP模型"""
+        for param in self.clip_model.parameters():
+            param.requires_grad = False
+        print(f"  CLIP模型已冻结")
+    
+    def unfreeze_clip(self, num_layers=None):
+        """
+        解冻CLIP模型
+        
+        参数:
+            num_layers: 要解冻的层数（从最后开始），None表示解冻全部层
+        """
+        if hasattr(self.clip_model, 'visual') and hasattr(self.clip_model.visual, 'transformer'):
+            transformer = self.clip_model.visual.transformer
+
+
+class PromptEnhancedClassificationModel(nn.Module):
+    """
+    基于提示词增强的分类模型，整合CLIP的视觉和文本特征
+    """
+    
+    def __init__(self, clip_model, classification_head, emotion_prompts, tokenizer, device):
+        """
+        参数:
+            clip_model: CLIP模型
+            classification_head: 分类头模型
+            emotion_prompts: 情感提示词列表
+            tokenizer: CLIP文本编码器
+            device: 设备
+        """
+        super(PromptEnhancedClassificationModel, self).__init__()
+        self.clip_model = clip_model
+        self.classification_head = classification_head
+        self.tokenizer = tokenizer
+        self.device = device
+        
+        # 预生成情感提示词的文本嵌入
+        self.prompt_embeddings = self._generate_prompt_embeddings(emotion_prompts)
+        
+        # 动态获取CLIP特征维度
+        self.clip_feature_dim = self._get_clip_feature_dim()
+        
+        # 特征融合层
+        self.fusion_layer = nn.Linear(self.clip_feature_dim + self.clip_feature_dim, self.clip_feature_dim)
+        self.fusion_activation = nn.GELU()
+    
+    def _get_clip_feature_dim(self):
+        """
+        获取CLIP模型的特征维度
+        
+        返回:
+            feature_dim: CLIP特征维度
+        """
+        if hasattr(self.clip_model, 'visual') and hasattr(self.clip_model.visual, 'output_dim'):
+            return self.clip_model.visual.output_dim
+        elif hasattr(self.clip_model, 'output_dim'):
+            return self.clip_model.output_dim
+        else:
+            return 768  # 默认ViT-L-14-336的特征维度
+    
+    def _generate_prompt_embeddings(self, emotion_prompts):
+        """
+        生成情感提示词的文本嵌入
+        
+        参数:
+            emotion_prompts: 情感提示词列表
+            
+        返回:
+            prompt_embeddings: 情感提示词的文本嵌入
+        """
+        print("\n📝 生成情感提示词嵌入...")
+        
+        # 编码文本
+        text_inputs = self.tokenizer(emotion_prompts).to(self.device)
+        
+        with torch.no_grad():
+            if hasattr(self.clip_model, 'encode_text'):
+                text_embeddings = self.clip_model.encode_text(text_inputs)
+            else:
+                text_embeddings = self.clip_model(text_inputs)
+        
+        # 归一化
+        text_embeddings /= text_embeddings.norm(dim=-1, keepdim=True)
+        
+        print(f"  已生成 {len(emotion_prompts)} 个情感提示词嵌入")
+        return text_embeddings
+    
+    def forward(self, x):
+        """前向传播"""
+        # 获取CLIP视觉特征
+        if hasattr(self.clip_model, 'visual'):
+            visual_features = self.clip_model.visual(x)
+        else:
+            visual_features = self.clip_model(x)
+        
+        # 获取CLIP视觉特征的均值
+        batch_size = visual_features.shape[0]
+        prompt_embeddings = self.prompt_embeddings.repeat(batch_size, 1, 1)
+        visual_features_expanded = visual_features.unsqueeze(1).repeat(1, self.prompt_embeddings.shape[0], 1)
+        
+        # 计算视觉特征与每个提示词嵌入的相似度
+        similarity = torch.cosine_similarity(visual_features_expanded, prompt_embeddings, dim=-1)
+        
+        # 注意力加权的提示词嵌入
+        attention_weights = torch.softmax(similarity, dim=1).unsqueeze(-1)
+        weighted_prompt_embeddings = torch.sum(attention_weights * prompt_embeddings, dim=1)
+        
+        # 融合视觉特征和加权的提示词嵌入
+        fused_features = torch.cat([visual_features, weighted_prompt_embeddings], dim=1)
+        fused_features = self.fusion_activation(self.fusion_layer(fused_features))
+        
+        # 分类
+        outputs = self.classification_head(fused_features)
         return outputs
     
     def get_clip_features(self, x):

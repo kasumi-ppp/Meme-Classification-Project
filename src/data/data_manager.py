@@ -211,21 +211,40 @@ class DataManager:
         
         print(f"  找到无标签子目录: {unlabeled_subdirs}")
         
+        # 为不同子目录设置权重
+        # 根据用户要求：动画GAN=0.2，无标签数据集（二次元表情包）=0.5
+        subdir_weights = {
+            "动画GAN": 0.2,
+            "无标签数据集（二次元表情包）": 0.5,
+            "无标签（特征不明显不全是二次元）": 0.3  # 默认权重
+        }
+        
         # 为每个无标签子目录创建数据集
         all_images = []
         all_labels = []
         
         for subdir in unlabeled_subdirs:
             subdir_path = os.path.join(semi_data_path, subdir)
+            # 获取该子目录的权重
+            weight = subdir_weights.get(subdir, 0.3)  # 默认权重
+            
             # 加载该子目录下的所有图片
             files = os.listdir(subdir_path)
             image_files = [f for f in files if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.webp'))]
             
+            print(f"  子目录: {subdir} | 图片数: {len(image_files)} | 权重: {weight}")
+            
             for img_file in image_files:
                 img_path = os.path.join(subdir_path, img_file)
-                all_images.append(img_path)
-                # 无标签数据使用-1作为占位符
-                all_labels.append(-1)
+                # 根据权重决定重复添加的次数
+                # 权重为0.2表示平均每5张添加1张，0.5表示平均每2张添加1张
+                if weight > 0:
+                    # 计算重复次数（向上取整）
+                    repeat_times = max(1, int(round(weight * 10)))  # 将权重乘以10转换为整数次数
+                    for _ in range(repeat_times):
+                        all_images.append(img_path)
+                        # 无标签数据使用-1作为占位符
+                        all_labels.append(-1)
         
         self.semi_dataset = CustomUnlabeledDataset(
             images=all_images,
@@ -233,7 +252,7 @@ class DataManager:
             transform=self.train_transform
         )
         
-        print(f"  半监督数据集总图片数: {len(self.semi_dataset)}")
+        print(f"  半监督数据集总图片数（含权重重复）: {len(self.semi_dataset)}")
         
         return self.semi_dataset
     
@@ -293,7 +312,7 @@ class DataManager:
                 class_name = original_dataset.classes[idx]
                 print(f"    {class_name}: {count}")
     
-    def create_dataloaders(self, batch_size=32, use_semi_supervised=False, pin_memory=True):
+    def create_dataloaders(self, batch_size=32, use_semi_supervised=False, pin_memory=True, labeled_weight=1.0):
         """
         创建数据加载器
         
@@ -301,6 +320,7 @@ class DataManager:
             batch_size: 批次大小
             use_semi_supervised: 是否使用半监督学习
             pin_memory: 是否使用pin_memory加速数据传输
+            labeled_weight: 有标签数据的权重（用于半监督学习，默认1.0）
         
         返回:
             train_loader: 训练集数据加载器
@@ -330,7 +350,8 @@ class DataManager:
             # 结合有标签和无标签数据创建半监督训练集
             semi_supervised_dataset = SemiSupervisedDataset(
                 labeled_dataset=self.train_dataset,
-                unlabeled_dataset=self.semi_dataset
+                unlabeled_dataset=self.semi_dataset,
+                labeled_weight=labeled_weight
             )
             
             train_loader = DataLoader(
@@ -441,28 +462,45 @@ class SemiSupervisedDataset(Dataset):
     参数:
         labeled_dataset: 有标签数据集
         unlabeled_dataset: 无标签数据集
+        labeled_weight: 有标签数据的权重（默认1.0，设置>1可提高有标签数据的采样概率）
     """
-    def __init__(self, labeled_dataset, unlabeled_dataset):
+    def __init__(self, labeled_dataset, unlabeled_dataset, labeled_weight=1.0):
         self.labeled_dataset = labeled_dataset
         self.unlabeled_dataset = unlabeled_dataset
         
         # 计算有标签和无标签数据的数量
         self.labeled_count = len(labeled_dataset)
         self.unlabeled_count = len(unlabeled_dataset)
+        self.labeled_weight = labeled_weight
+        
+        # 创建样本索引列表，根据权重重复有标签样本
+        self.sample_indices = []
+        
+        # 添加有标签样本，根据权重重复
+        for i in range(self.labeled_count):
+            # 根据权重添加样本，权重越大，添加次数越多
+            for _ in range(int(self.labeled_weight)):
+                self.sample_indices.append((i, True))
+        
+        # 添加无标签样本
+        for i in range(self.unlabeled_count):
+            self.sample_indices.append((i, False))
     
     def __len__(self):
         """返回数据集大小"""
-        return self.labeled_count + self.unlabeled_count
+        return len(self.sample_indices)
     
     def __getitem__(self, idx):
         """获取指定索引的图片和标签"""
-        if idx < self.labeled_count:
+        sample_idx, is_labeled = self.sample_indices[idx]
+        
+        if is_labeled:
             # 返回有标签数据
-            image, label = self.labeled_dataset[idx]
+            image, label = self.labeled_dataset[sample_idx]
             return image, label, True  # True表示有标签
         else:
             # 返回无标签数据
-            image, _ = self.unlabeled_dataset[idx - self.labeled_count]
+            image, _ = self.unlabeled_dataset[sample_idx]
             return image, -1, False  # False表示无标签
 
 
@@ -604,18 +642,18 @@ def get_transforms(image_size=224):
         train_transform: 训练集变换
         val_test_transform: 验证集和测试集变换
     """
-    # 训练集数据增强
+    # 训练集数据增强 - 简化版本，减少CPU密集型操作
     train_transform = transforms.Compose([
-        transforms.Resize((image_size + 20, image_size + 20)),  # 先放大再裁剪
-        transforms.RandomCrop(size=image_size),  # 随机裁剪
-        transforms.RandomHorizontalFlip(p=0.5),  # 水平翻转
-        transforms.RandomVerticalFlip(p=0.05),  # 垂直翻转
-        transforms.RandomRotation(degrees=15),  # 随机旋转
-        transforms.ColorJitter(brightness=0.1, contrast=0.1, saturation=0.1, hue=0.05),  # 颜色抖动
+        transforms.Resize((image_size, image_size)),  # 直接resize到目标大小，避免先放大再裁剪
+        transforms.RandomHorizontalFlip(p=0.5),  # 保留水平翻转
+        # 移除垂直翻转（效果有限且消耗CPU）
+        # 移除随机旋转（CPU密集型）
+        # 简化颜色抖动，降低强度
+        transforms.ColorJitter(brightness=0.05, contrast=0.05, saturation=0.05, hue=0.02),  # 降低颜色抖动强度
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073],
                              std=[0.26862954, 0.26130258, 0.27577711]),
-        transforms.RandomErasing(p=0.2, scale=(0.02, 0.2), ratio=(0.3, 3.3)),  # 随机擦除
+        # 移除随机擦除（CPU密集型）
     ])
     
     # 验证集和测试集预处理
