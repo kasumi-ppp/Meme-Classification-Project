@@ -385,9 +385,16 @@ class PromptEnhancedClassificationModel(nn.Module):
         # 动态获取CLIP特征维度
         self.clip_feature_dim = self._get_clip_feature_dim()
         
-        # 特征融合层
-        self.fusion_layer = nn.Linear(self.clip_feature_dim + self.clip_feature_dim, self.clip_feature_dim)
-        self.fusion_activation = nn.GELU()
+        # 增强版特征融合层
+        self.fusion_layer = nn.Sequential(
+            nn.Linear(self.clip_feature_dim + self.clip_feature_dim, self.clip_feature_dim * 2),
+            nn.BatchNorm1d(self.clip_feature_dim * 2),
+            nn.GELU(),
+            nn.Dropout(0.2),
+            nn.Linear(self.clip_feature_dim * 2, self.clip_feature_dim),
+            nn.BatchNorm1d(self.clip_feature_dim),
+            nn.GELU()
+        )
     
     def _get_clip_feature_dim(self):
         """
@@ -452,7 +459,10 @@ class PromptEnhancedClassificationModel(nn.Module):
         
         # 融合视觉特征和加权的提示词嵌入
         fused_features = torch.cat([visual_features, weighted_prompt_embeddings], dim=1)
-        fused_features = self.fusion_activation(self.fusion_layer(fused_features))
+        fused_features = self.fusion_layer(fused_features)  # 注意：融合层已经包含激活函数
+        
+        # 添加残差连接，提高特征流动和模型稳定性
+        fused_features = fused_features + visual_features
         
         # 分类
         outputs = self.classification_head(fused_features)

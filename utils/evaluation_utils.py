@@ -2,9 +2,71 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import os
+
+
+class FocalLoss(nn.Module):
+    """
+    Focal Loss实现，用于解决类别不平衡问题
+    论文：https://arxiv.org/abs/1708.02002
+    
+    参数:
+        alpha: 类别权重，None表示不使用权重
+        gamma: 聚焦参数，默认2
+        reduction: 损失聚合方式，默认mean
+    """
+    def __init__(self, alpha=None, gamma=2, reduction='mean'):
+        super(FocalLoss, self).__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.reduction = reduction
+        
+        # 如果alpha是列表，转换为张量
+        if alpha is not None:
+            if isinstance(alpha, list):
+                self.alpha = torch.tensor(alpha)
+    
+    def forward(self, inputs, targets):
+        """
+        前向传播
+        
+        参数:
+            inputs: 模型输出的logits
+            targets: 真实标签
+            
+        返回:
+            focal_loss: Focal Loss值
+        """
+        # 计算交叉熵损失
+        ce_loss = F.cross_entropy(inputs, targets, reduction='none')
+        
+        # 计算概率
+        pt = torch.exp(-ce_loss)
+        
+        # 应用聚焦参数gamma
+        focal_loss = (1 - pt) ** self.gamma * ce_loss
+        
+        # 应用类别权重alpha
+        if self.alpha is not None:
+            # 确保alpha与目标设备一致
+            if self.alpha.device != inputs.device:
+                self.alpha = self.alpha.to(inputs.device)
+            
+            # 获取对应类别的权重
+            alpha_t = self.alpha[targets]
+            focal_loss = alpha_t * focal_loss
+        
+        # 损失聚合
+        if self.reduction == 'mean':
+            return focal_loss.mean()
+        elif self.reduction == 'sum':
+            return focal_loss.sum()
+        else:
+            return focal_loss
+
 
 
 def train_one_epoch(model, train_loader, criterion, optimizer, augmenter=None, device=None, show_progress=True):

@@ -26,7 +26,7 @@ DATA_CONFIG = {
     "core_data_dir": "data/archive",              # 核心小样本数据集
     "semi_data_dir": "data",  # 半监督数据集
     "pseudo_data_dir": "data/pseudo_labels",      # 伪标签数据集
-    "emotion_classes": ["angry", "confused", "happy", "sad", "shock", "shy"]
+    "emotion_classes": ["angry", "confused", "happy", "like", "sad", "see", "shy", "sigh", "surprised"]
 }
 
 
@@ -179,14 +179,18 @@ class DataManager:
         self.val_dataset = None        # 验证集
         self.test_dataset = None       # 测试集
     
-    def load_core_dataset(self, is_labeled=True):
+    def load_core_dataset(self, is_labeled=True, data_dir=None, classes=None):
         """加载核心小样本数据集"""
         print("\n📊 加载核心小样本数据集...")
         
+        # 使用传入的参数或默认值
+        dataset_dir = data_dir if data_dir is not None else DATA_CONFIG["core_data_dir"]
+        dataset_classes = classes if classes is not None else DATA_CONFIG["emotion_classes"]
+        
         self.core_dataset = AnimeEmotionDataset(
-            data_dir=DATA_CONFIG["core_data_dir"],
+            data_dir=dataset_dir,
             transform=self.train_transform,
-            classes=DATA_CONFIG["emotion_classes"],
+            classes=dataset_classes,
             is_labeled=is_labeled
         )
         
@@ -203,11 +207,10 @@ class DataManager:
         """加载半监督数据集"""
         print("\n📊 加载半监督数据集...")
         
-        # 获取无标签数据的子目录（排除archive）
+        # 获取半监督数据集子目录
         semi_data_path = DATA_CONFIG["semi_data_dir"]
-        all_subdirs = os.listdir(semi_data_path)
-        # 只加载无标签的子目录
-        unlabeled_subdirs = [d for d in all_subdirs if d != "archive" and os.path.isdir(os.path.join(semi_data_path, d))]
+        # 根据用户要求，只使用'动画GAN'作为半监督数据集，其他文件夹留作后续分类活动
+        unlabeled_subdirs = ["动画GAN"] if "动画GAN" in os.listdir(semi_data_path) else []
         
         print(f"  找到无标签子目录: {unlabeled_subdirs}")
         
@@ -312,7 +315,7 @@ class DataManager:
                 class_name = original_dataset.classes[idx]
                 print(f"    {class_name}: {count}")
     
-    def create_dataloaders(self, batch_size=32, use_semi_supervised=False, pin_memory=True, labeled_weight=1.0):
+    def create_dataloaders(self, batch_size=32, use_semi_supervised=False, pin_memory=True, labeled_weight=1.0, num_workers=4, prefetch_factor=2):
         """
         创建数据加载器
         
@@ -321,6 +324,8 @@ class DataManager:
             use_semi_supervised: 是否使用半监督学习
             pin_memory: 是否使用pin_memory加速数据传输
             labeled_weight: 有标签数据的权重（用于半监督学习，默认1.0）
+            num_workers: 数据加载worker数量
+            prefetch_factor: 预加载因子
         
         返回:
             train_loader: 训练集数据加载器
@@ -329,21 +334,23 @@ class DataManager:
         """
         print("\n🚚 创建数据加载器...")
         
-        # 创建验证集和测试集数据加载器
+        # 创建验证集和测试集数据加载器 - 优化显存利用率
         val_loader = DataLoader(
             self.val_dataset,
             batch_size=batch_size,
             shuffle=False,
-            num_workers=4,
-            pin_memory=pin_memory
+            num_workers=num_workers,  # 使用指定的worker数量
+            pin_memory=pin_memory,  # 使用指定的pin_memory设置
+            prefetch_factor=prefetch_factor  # 使用指定的预加载因子
         )
         
         test_loader = DataLoader(
             self.test_dataset,
             batch_size=batch_size,
             shuffle=False,
-            num_workers=4,
-            pin_memory=pin_memory
+            num_workers=num_workers,  # 使用指定的worker数量
+            pin_memory=pin_memory,  # 使用指定的pin_memory设置
+            prefetch_factor=prefetch_factor  # 使用指定的预加载因子
         )
         
         if use_semi_supervised and self.semi_dataset is not None:
@@ -358,8 +365,9 @@ class DataManager:
                 semi_supervised_dataset,
                 batch_size=batch_size,
                 shuffle=True,
-                num_workers=4,
-                pin_memory=pin_memory
+                num_workers=num_workers,  # 使用指定的worker数量
+                pin_memory=pin_memory,  # 使用指定的pin_memory设置
+                prefetch_factor=prefetch_factor  # 使用指定的预加载因子
             )
             
             print(f"  半监督训练集: {len(semi_supervised_dataset)} 张图片")
@@ -371,8 +379,9 @@ class DataManager:
                 self.train_dataset,
                 batch_size=batch_size,
                 shuffle=True,
-                num_workers=4,
-                pin_memory=pin_memory
+                num_workers=num_workers,  # 使用指定的worker数量
+                pin_memory=pin_memory,  # 使用指定的pin_memory设置
+                prefetch_factor=prefetch_factor  # 使用指定的预加载因子
             )
             
             print(f"  仅使用有标签数据训练，样本数: {len(self.train_dataset)}")
@@ -392,8 +401,8 @@ class DataManager:
             self.semi_dataset,
             batch_size=batch_size,
             shuffle=False,
-            num_workers=4,
-            pin_memory=True
+            num_workers=1,  # 减少worker数量，降低RAM占用
+            pin_memory=False  # 关闭pin_memory，减少锁定的RAM
         )
         
         return semi_loader
@@ -453,6 +462,31 @@ class DataManager:
         
         print(f"  伪标签数据集总图片数: {len(self.pseudo_dataset)}")
         return self.pseudo_dataset
+    
+    def set_finetuning_transform(self, image_size=336):
+        """
+        设置为微调专用的增强策略
+        
+        参数:
+            image_size: 图像大小
+        """
+        print("🔄 切换到微调阶段专用数据增强策略...")
+        # 获取微调专用的增强策略
+        train_transform, _ = get_transforms(image_size=image_size, for_finetuning=True)
+        self.train_transform = train_transform
+        
+        # 更新训练数据集的变换
+        if hasattr(self, 'train_dataset') and self.train_dataset is not None:
+            if hasattr(self.train_dataset, 'dataset'):  # 如果是Subset
+                self.train_dataset.dataset.transform = self.train_transform
+            else:
+                self.train_dataset.transform = self.train_transform
+        
+        # 更新核心数据集的变换
+        if hasattr(self, 'core_dataset') and self.core_dataset is not None:
+            self.core_dataset.transform = self.train_transform
+            
+        print("✅ 已切换到微调阶段专用增强策略")
 
 
 class SemiSupervisedDataset(Dataset):
@@ -631,30 +665,47 @@ class AdvancedAugmentation:
         plt.show()
 
 # 数据变换函数
-def get_transforms(image_size=224):
+def get_transforms(image_size=224, for_finetuning=False):
     """
     获取数据变换
     
     参数:
-        image_size: 图片大小
+        image_size: 图像大小
+        for_finetuning: 是否为微调阶段使用
         
     返回:
         train_transform: 训练集变换
         val_test_transform: 验证集和测试集变换
     """
-    # 训练集数据增强 - 简化版本，减少CPU密集型操作
-    train_transform = transforms.Compose([
-        transforms.Resize((image_size, image_size)),  # 直接resize到目标大小，避免先放大再裁剪
-        transforms.RandomHorizontalFlip(p=0.5),  # 保留水平翻转
-        # 移除垂直翻转（效果有限且消耗CPU）
-        # 移除随机旋转（CPU密集型）
-        # 简化颜色抖动，降低强度
-        transforms.ColorJitter(brightness=0.05, contrast=0.05, saturation=0.05, hue=0.02),  # 降低颜色抖动强度
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073],
-                             std=[0.26862954, 0.26130258, 0.27577711]),
-        # 移除随机擦除（CPU密集型）
-    ])
+    if for_finetuning:
+        # 微调阶段专用增强 - 恢复部分有效的增强操作
+        train_transform = transforms.Compose([
+            transforms.Resize((image_size, image_size)),  # 直接调整大小
+            transforms.RandomHorizontalFlip(p=0.5),  # 水平翻转
+            transforms.RandomRotation(degrees=10),  # 适度旋转±10度（比之前的15度小）
+            transforms.ColorJitter(
+                brightness=0.1, 
+                contrast=0.1, 
+                saturation=0.1
+            ),  # 恢复颜色抖动强度
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073],
+                                 std=[0.26862954, 0.26130258, 0.27577711]),
+        ])
+    else:
+        # 训练集数据增强 - 简化版本，移除CPU密集型操作
+        train_transform = transforms.Compose([
+            transforms.Resize((image_size, image_size)),  # 直接调整大小
+            transforms.RandomHorizontalFlip(p=0.5),  # 仅保留水平翻转
+            transforms.ColorJitter(
+                brightness=0.05, 
+                contrast=0.05, 
+                saturation=0.05
+            ),  # 降低颜色抖动强度
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073],
+                                 std=[0.26862954, 0.26130258, 0.27577711]),
+        ])
     
     # 验证集和测试集预处理
     val_test_transform = transforms.Compose([
