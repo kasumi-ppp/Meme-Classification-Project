@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import os
@@ -109,7 +110,7 @@ def train_one_epoch(model, train_loader, criterion, optimizer, augmenter=None, d
             
             # 前向传播（混合精度）
             optimizer.zero_grad()
-            with torch.cuda.amp.autocast(enabled=device.type == "cuda"):
+            with torch.amp.autocast('cuda', enabled=device.type == "cuda"):
                 outputs = model(images)
                 
                 # 计算损失
@@ -303,4 +304,58 @@ def load_checkpoint(model, optimizer, checkpoint_path):
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
     
     return checkpoint['epoch'], checkpoint['train_loss'], checkpoint['val_loss'], checkpoint['val_acc']
+
+
+class LabelSmoothingLoss(nn.Module):
+    """
+    标签平滑损失函数
+    用于增强模型泛化能力，防止过拟合
+    """
+    def __init__(self, classes=6, smoothing=0.1, reduction='mean'):
+        super(LabelSmoothingLoss, self).__init__()
+        self.confidence = 1.0 - smoothing
+        self.smoothing = smoothing
+        self.classes = classes
+        self.reduction = reduction
+    
+    def forward(self, inputs, targets):
+        # 确保标签是长整型且在有效范围内
+        targets = targets.long()
+        targets = torch.clamp(targets, 0, self.classes - 1)
+        
+        # 获取批次大小和类别数
+        batch_size, num_classes = inputs.size()
+        
+        # 计算每个类别的权重
+        smooth_weight = self.smoothing / num_classes
+        
+        # 计算基础损失（交叉熵）
+        log_probs = F.log_softmax(inputs, dim=1)
+        
+        # 安全地计算目标类别的对数概率
+        # 避免使用scatter操作，直接索引
+        try:
+            # 获取目标类别的对数概率
+            target_log_probs = log_probs[range(batch_size), targets]
+            
+            # 计算平滑损失
+            # 正确的标签：置信度 * 目标类别概率
+            # 其他标签：平滑权重 * 其他类别概率
+            loss = - (self.confidence * target_log_probs + 
+                      self.smoothing * log_probs.sum(dim=1) - 
+                      self.smoothing * target_log_probs)
+        except Exception as e:
+            print(f"Error in LabelSmoothingLoss: {e}")
+            print(f"Targets shape: {targets.shape}, Targets min: {targets.min()}, Targets max: {targets.max()}")
+            print(f"Inputs shape: {inputs.shape}")
+            # 回退到普通交叉熵损失
+            loss = F.cross_entropy(inputs, targets, reduction='none')
+        
+        # 根据reduction参数进行处理
+        if self.reduction == 'mean':
+            return loss.mean()
+        elif self.reduction == 'sum':
+            return loss.sum()
+        else:
+            return loss
 

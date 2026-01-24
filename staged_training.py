@@ -25,7 +25,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from src.models.model_builder import ModelBuilder
 from src.data.data_manager import DataManager, get_transforms, AdvancedAugmentation
 from utils.data_utils import set_seed, get_device, calculate_class_weights, print_gpu_usage
-from utils.evaluation_utils import train_one_epoch, evaluate, save_checkpoint, load_checkpoint, plot_training_history
+from utils.evaluation_utils import train_one_epoch, evaluate, save_checkpoint, load_checkpoint, plot_training_history, LabelSmoothingLoss
 from torch.utils.data import DataLoader, Dataset
 
 
@@ -95,12 +95,12 @@ CONFIG = {
     # 提示词配置
     "use_prompt": True,
     "emotion_prompts": [
-        "happy, smiling, cheerful expression, bright eyes",
-        "angry, furious expression, frowning, sharp eyes",
-        "confused, puzzled expression, tilted head",
-        "sad, crying, teary eyes, downcast gaze",
-        "shy, blushing, embarrassed expression, looking away",
-        "shocked, surprised expression, wide eyes, open mouth"
+        "anime style, happy expression, big smile, sparkling eyes, cheerful mood, blushing cheeks, positive vibe",
+        "anime style, angry expression, furrowed brows, sharp piercing eyes, clenched teeth, dark shadow, anger symbol",
+        "anime style, confused expression, tilted head, questioning eyes, puzzled look, raised eyebrow",
+        "anime style, sad expression, teary eyes, downcast gaze, gloomy mood, slumped posture",
+        "anime style, shy expression, blushing cheeks, looking away, embarrassed smile, hands covering face",
+        "anime style, shocked expression, wide open eyes, open mouth, star-shaped eyes, frozen posture"
     ],
     
     # 数据拆分比例
@@ -271,7 +271,7 @@ class StagedTrainer:
         print_gpu_usage()
         
         # 初始化损失函数和优化器
-        criterion = nn.CrossEntropyLoss(weight=self.class_weights)
+        criterion = LabelSmoothingLoss(classes=len(self.config["emotion_classes"]), smoothing=0.1)
         optimizer = optim.AdamW(
             model.parameters(),
             lr=self.config["stage1"]["learning_rate"],
@@ -456,7 +456,7 @@ class StagedTrainer:
                 T_max=2  # 每轮迭代训练2个epoch
             )
             
-            criterion = nn.CrossEntropyLoss(weight=self.class_weights)
+            criterion = LabelSmoothingLoss(classes=len(self.config["emotion_classes"]), smoothing=0.1)
             
             # 微调模型
             for epoch in range(2):  # 每轮迭代训练2个epoch
@@ -523,7 +523,7 @@ class StagedTrainer:
         self.unfreeze_clip_layers(model, num_layers=5)  # 解冻最后5层，适度增加训练灵活性
         
         # 初始化损失函数和优化器
-        criterion = nn.CrossEntropyLoss(weight=self.class_weights)
+        criterion = LabelSmoothingLoss(classes=len(self.config["emotion_classes"]), smoothing=0.1)
         optimizer = optim.AdamW(
             model.parameters(),
             lr=self.config["stage3"]["learning_rate"],
@@ -840,7 +840,7 @@ class StagedTrainer:
         )
         
         # 评估模型
-        criterion = nn.CrossEntropyLoss(weight=self.class_weights)
+        criterion = LabelSmoothingLoss(classes=len(self.config["emotion_classes"]), smoothing=0.1)
         test_loss, test_acc = evaluate(
             model=model,
             val_loader=test_loader,

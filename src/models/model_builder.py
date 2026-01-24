@@ -224,13 +224,13 @@ class SelfAttention(nn.Module):
 
 class ClassificationHead(nn.Module):
     """
-    分类头模型，用于CLIP的特征输出
+    增强版分类头模型，用于CLIP的特征输出
     
-    结构：CLIP特征(512) → 全连接(1024) → BatchNorm → LeakyReLU → Dropout → 
-          自注意力层 → 全连接(512) → BatchNorm → LeakyReLU → Dropout → 全连接(7)
+    结构：CLIP特征(512) → 全连接(1024) → BatchNorm → GELU → Dropout → 
+          多头自注意力层 → 全连接(512) → BatchNorm → GELU → Dropout → 全连接(6)
     """
     
-    def __init__(self, input_dim=512, hidden_dim=512, num_classes=7, dropout=0.4):
+    def __init__(self, input_dim=512, hidden_dim=1024, num_classes=6, dropout=0.5):
         """
         参数:
             input_dim: 输入特征维度
@@ -240,25 +240,31 @@ class ClassificationHead(nn.Module):
         """
         super(ClassificationHead, self).__init__()
         
-        # 定义带有注意力机制的分类头结构
-        self.classifier = nn.Sequential(
-            nn.Linear(input_dim, 1024),
-            nn.BatchNorm1d(1024),
-            nn.LeakyReLU(negative_slope=0.1),
+        # 增强版特征提取器
+        self.feature_extractor = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.GELU(),
             nn.Dropout(dropout)
         )
         
-        # 添加自注意力层
-        self.attention = SelfAttention(dim=1024, heads=4, dropout=dropout)
+        # 多头自注意力层
+        self.attention = nn.MultiheadAttention(hidden_dim, 8, dropout=dropout, batch_first=True)
+        self.norm = nn.LayerNorm(hidden_dim)
         
-        self.final_layers = nn.Sequential(
-            nn.Linear(1024, 512),
+        # 最终分类层
+        self.classifier = nn.Sequential(
+            nn.Linear(hidden_dim, 512),
             nn.BatchNorm1d(512),
-            nn.LeakyReLU(negative_slope=0.1),
+            nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(512, 256),
             nn.BatchNorm1d(256),
-            nn.LeakyReLU(negative_slope=0.1),
+            nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(256, num_classes)
         )
@@ -268,7 +274,24 @@ class ClassificationHead(nn.Module):
     
     def _init_weights(self):
         """使用He初始化权重"""
-        # 初始化第一部分的分类器
+        # 初始化特征提取器
+        for layer in self.feature_extractor:
+            if isinstance(layer, nn.Linear):
+                # He初始化权重
+                init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity='relu')
+                # 偏置初始化为0
+                if layer.bias is not None:
+                    init.constant_(layer.bias, 0.0)
+        
+        # 初始化多头自注意力层
+        if hasattr(self.attention, 'in_proj_weight'):
+            init.kaiming_normal_(self.attention.in_proj_weight, mode='fan_in', nonlinearity='relu')
+        if hasattr(self.attention, 'out_proj'):
+            init.kaiming_normal_(self.attention.out_proj.weight, mode='fan_in', nonlinearity='relu')
+            if self.attention.out_proj.bias is not None:
+                init.constant_(self.attention.out_proj.bias, 0.0)
+        
+        # 初始化分类器
         for layer in self.classifier:
             if isinstance(layer, nn.Linear):
                 # He初始化权重
@@ -277,33 +300,21 @@ class ClassificationHead(nn.Module):
                 if layer.bias is not None:
                     init.constant_(layer.bias, 0.0)
         
-        # 初始化自注意力层
-        for layer in [self.attention.q, self.attention.k, self.attention.v, self.attention.out]:
-            init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity='relu')
-            if layer.bias is not None:
-                init.constant_(layer.bias, 0.0)
-        
-        # 初始化最终层
-        for layer in self.final_layers:
-            if isinstance(layer, nn.Linear):
-                # He初始化权重
-                init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity='relu')
-                # 偏置初始化为0
-                if layer.bias is not None:
-                    init.constant_(layer.bias, 0.0)
-        
-        print(f"  分类头使用He初始化完成")
+        print(f"  增强版分类头使用He初始化完成")
     
     def forward(self, x):
         """前向传播"""
-        # 第一部分特征提取
-        features = self.classifier(x)
+        # 特征提取
+        features = self.feature_extractor(x)
         
-        # 添加注意力机制
-        attention_features = self.attention(features.unsqueeze(1))
+        # 应用多头自注意力
+        features = features.unsqueeze(1)  # 添加序列维度
+        attn_output, _ = self.attention(features, features, features)
+        attended_features = self.norm(features + attn_output)
+        attended_features = attended_features.squeeze(1)
         
         # 最终分类
-        outputs = self.final_layers(attention_features)
+        outputs = self.classifier(attended_features)
         
         return outputs
 

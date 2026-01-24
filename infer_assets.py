@@ -29,12 +29,12 @@ CONFIG = {
     "confidence_threshold": 0.5,  # 提高阈值，置信度低于0.5的分到others
     "use_prompt": True,
     "emotion_prompts": [
-        "happy, smiling, cheerful expression, bright eyes",
-        "angry, furious expression, frowning, sharp eyes",
-        "confused, puzzled expression, tilted head",
-        "sad, crying, teary eyes, downcast gaze",
-        "shy, blushing, embarrassed expression, looking away",
-        "shocked, surprised expression, wide eyes, open mouth"
+        "anime style, happy expression, big smile, sparkling eyes, cheerful mood, joyful atmosphere",
+        "anime style, angry expression, furrowed brows, sharp eyes, clenched teeth, dark shadow on face, anger symbol",
+        "anime style, confused expression, puzzled face, tilted head, question mark symbol, uncertainty",
+        "anime style, sad expression, teary eyes, crying, downcast gaze, emotional sadness",
+        "anime style, shy expression, blushing cheeks, looking away, embarrassed smile, timid feeling",
+        "anime style, shocked expression, wide eyes, open mouth, exclamation mark, sudden surprise"
     ]
 }
 

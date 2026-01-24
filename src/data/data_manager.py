@@ -209,18 +209,12 @@ class DataManager:
         
         # 获取半监督数据集子目录
         semi_data_path = DATA_CONFIG["semi_data_dir"]
-        # 根据用户要求，只使用'动画GAN'作为半监督数据集，其他文件夹留作后续分类活动
+        
+        # 根据新的数据集结构：第二行为半监督数据
+        # 只使用'动画GAN'作为半监督数据集
         unlabeled_subdirs = ["动画GAN"] if "动画GAN" in os.listdir(semi_data_path) else []
         
-        print(f"  找到无标签子目录: {unlabeled_subdirs}")
-        
-        # 为不同子目录设置权重
-        # 根据用户要求：动画GAN=0.2，无标签数据集（二次元表情包）=0.5
-        subdir_weights = {
-            "动画GAN": 0.2,
-            "无标签数据集（二次元表情包）": 0.5,
-            "无标签（特征不明显不全是二次元）": 0.3  # 默认权重
-        }
+        print(f"  找到半监督子目录: {unlabeled_subdirs}")
         
         # 为每个无标签子目录创建数据集
         all_images = []
@@ -228,26 +222,18 @@ class DataManager:
         
         for subdir in unlabeled_subdirs:
             subdir_path = os.path.join(semi_data_path, subdir)
-            # 获取该子目录的权重
-            weight = subdir_weights.get(subdir, 0.3)  # 默认权重
             
             # 加载该子目录下的所有图片
             files = os.listdir(subdir_path)
             image_files = [f for f in files if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.webp'))]
             
-            print(f"  子目录: {subdir} | 图片数: {len(image_files)} | 权重: {weight}")
+            print(f"  子目录: {subdir} | 图片数: {len(image_files)}")
             
             for img_file in image_files:
                 img_path = os.path.join(subdir_path, img_file)
-                # 根据权重决定重复添加的次数
-                # 权重为0.2表示平均每5张添加1张，0.5表示平均每2张添加1张
-                if weight > 0:
-                    # 计算重复次数（向上取整）
-                    repeat_times = max(1, int(round(weight * 10)))  # 将权重乘以10转换为整数次数
-                    for _ in range(repeat_times):
-                        all_images.append(img_path)
-                        # 无标签数据使用-1作为占位符
-                        all_labels.append(-1)
+                all_images.append(img_path)
+                # 无标签数据使用-1作为占位符
+                all_labels.append(-1)
         
         self.semi_dataset = CustomUnlabeledDataset(
             images=all_images,
@@ -255,9 +241,50 @@ class DataManager:
             transform=self.train_transform
         )
         
-        print(f"  半监督数据集总图片数（含权重重复）: {len(self.semi_dataset)}")
+        print(f"  半监督数据集总图片数: {len(self.semi_dataset)}")
         
         return self.semi_dataset
+    
+    def load_test_dataset(self):
+        """加载测试分类的表情包数据集"""
+        print("\n📊 加载测试分类数据集...")
+        
+        # 获取测试数据集子目录
+        semi_data_path = DATA_CONFIG["semi_data_dir"]
+        
+        # 根据新的数据集结构：第三行为要测试分类的表情包
+        test_subdirs = ["无标签数据集（二次元表情包）"] if "无标签数据集（二次元表情包）" in os.listdir(semi_data_path) else []
+        
+        print(f"  找到测试分类子目录: {test_subdirs}")
+        
+        # 为每个测试子目录创建数据集
+        all_images = []
+        all_labels = []
+        
+        for subdir in test_subdirs:
+            subdir_path = os.path.join(semi_data_path, subdir)
+            
+            # 加载该子目录下的所有图片
+            files = os.listdir(subdir_path)
+            image_files = [f for f in files if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.webp'))]
+            
+            print(f"  子目录: {subdir} | 图片数: {len(image_files)}")
+            
+            for img_file in image_files:
+                img_path = os.path.join(subdir_path, img_file)
+                all_images.append(img_path)
+                # 测试数据使用-1作为占位符
+                all_labels.append(-1)
+        
+        self.test_dataset = CustomUnlabeledDataset(
+            images=all_images,
+            labels=all_labels,
+            transform=self.val_test_transform
+        )
+        
+        print(f"  测试分类数据集总图片数: {len(self.test_dataset)}")
+        
+        return self.test_dataset
     
     def split_dataset(self, dataset, train_ratio=0.7, val_ratio=0.15, test_ratio=0.15):
         """
@@ -678,33 +705,40 @@ def get_transforms(image_size=224, for_finetuning=False):
         val_test_transform: 验证集和测试集变换
     """
     if for_finetuning:
-        # 微调阶段专用增强 - 恢复部分有效的增强操作
+        # 微调阶段专用增强 - 完整增强策略
         train_transform = transforms.Compose([
-            transforms.Resize((image_size, image_size)),  # 直接调整大小
-            transforms.RandomHorizontalFlip(p=0.5),  # 水平翻转
-            transforms.RandomRotation(degrees=10),  # 适度旋转±10度（比之前的15度小）
+            transforms.RandomResizedCrop(image_size, scale=(0.8, 1.0)),
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.RandomRotation(degrees=15),
             transforms.ColorJitter(
-                brightness=0.1, 
-                contrast=0.1, 
-                saturation=0.1
-            ),  # 恢复颜色抖动强度
+                brightness=0.2, 
+                contrast=0.2, 
+                saturation=0.2,
+                hue=0.1
+            ),
+            transforms.RandomGrayscale(p=0.2),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073],
                                  std=[0.26862954, 0.26130258, 0.27577711]),
+            transforms.RandomErasing(p=0.3, scale=(0.02, 0.33))
         ])
     else:
-        # 训练集数据增强 - 简化版本，移除CPU密集型操作
+        # 训练集数据增强 - 完整增强策略
         train_transform = transforms.Compose([
-            transforms.Resize((image_size, image_size)),  # 直接调整大小
-            transforms.RandomHorizontalFlip(p=0.5),  # 仅保留水平翻转
+            transforms.RandomResizedCrop(image_size, scale=(0.8, 1.0)),
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.RandomRotation(degrees=15),
             transforms.ColorJitter(
-                brightness=0.05, 
-                contrast=0.05, 
-                saturation=0.05
-            ),  # 降低颜色抖动强度
+                brightness=0.2, 
+                contrast=0.2, 
+                saturation=0.2,
+                hue=0.1
+            ),
+            transforms.RandomGrayscale(p=0.2),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073],
                                  std=[0.26862954, 0.26130258, 0.27577711]),
+            transforms.RandomErasing(p=0.3, scale=(0.02, 0.33))
         ])
     
     # 验证集和测试集预处理
